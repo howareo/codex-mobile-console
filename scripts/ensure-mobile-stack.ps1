@@ -115,7 +115,9 @@ try {
       try { $preferredBinary = Resolve-PreferredCodexBinary -RuntimeDir $RuntimeDir }
       catch { Write-AutostartLog "首选 Codex 快照失效，将重新发现当前完整运行时：$($_.Exception.Message)" }
     }
-    $installedBinary = try { Resolve-InstalledCodexBinary } catch { $null }
+    $pin = Get-CodexRuntimePin $RuntimeDir -Full
+    if ($pin) { $preferredBinary = $pin.snapshotBinary }
+    $installedBinary = if (-not $pin) { try { Resolve-InstalledCodexBinary } catch { $null } }
     if ($installedBinary) {
       $comparisonBinary = if ($preferredBinary) { $preferredBinary } elseif ($stateBinary) { $stateBinary } else { $null }
       $binaryUpdate = Register-CodexBinaryUpdate -RuntimeDir $RuntimeDir -InstalledBinary $installedBinary -RunningBinary $comparisonBinary
@@ -123,7 +125,7 @@ try {
       elseif ($binaryUpdate.status -eq 'staged') { Write-AutostartLog "Codex 安装候选已验证并预存：$($binaryUpdate.record.version)。" }
     }
     $pendingSwitchPath = Join-Path $RuntimeDir 'pending-app-server-switch.json'
-    $pendingSwitch = Read-CodexBinaryRecord -Path $pendingSwitchPath
+    $pendingSwitch = if (-not $pin) { Read-CodexBinaryRecord -Path $pendingSwitchPath }
     $pendingBinary = if ($ApplyPendingSwitch -and $pendingSwitch -and (Test-CodexPendingBinarySwitch -Record $pendingSwitch -Full)) { [string]$pendingSwitch.snapshotBinary } else { $null }
     if ($pendingSwitch -and -not $ApplyPendingSwitch) { Write-AutostartLog 'Codex 新版本已预存，普通故障自愈继续使用上一个首选快照，等待用户维护窗口。' }
     elseif ($pendingSwitch -and -not $pendingBinary) { Write-AutostartLog '待切换 Codex bundle 无效，保留标记供诊断并使用上一个首选快照。' }

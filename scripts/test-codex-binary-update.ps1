@@ -21,6 +21,42 @@ try {
   $runtime = Join-Path $fixtureRoot 'runtime'
   $oldBinary = New-FixtureBundle (Join-Path $fixtureRoot 'installed\old') 'old'
   $newBinary = New-FixtureBundle (Join-Path $fixtureRoot 'installed\new') 'new'
+  $legacyRoot = Join-Path $fixtureRoot 'legacy-cache'
+  $legacyBinary = New-FixtureBundle (Join-Path $legacyRoot 'old') 'legacy'
+  $desktopRoot = Join-Path $fixtureRoot 'OpenAI.Codex_26.999.1234.0_x64__fixture'
+  $desktopBinary = New-FixtureBundle (Join-Path $desktopRoot 'app\resources') 'desktop'
+  $originalAssertBundle = ${function:Assert-CodexBundle}
+  try {
+    function Assert-CodexBundle {}
+    $driveRoot = [System.IO.Path]::GetPathRoot($fixtureRoot)
+    foreach ($leaf in @('codex', 'resources')) {
+      $shallowSource = Join-Path $driveRoot "$leaf\codex.exe"
+      Assert-Equal (Get-CodexBundleSnapshotPath -SourceBinary $shallowSource -RuntimeDir $runtime) (Join-Path $runtime "codex-bundles\$leaf\codex.exe") '浅层非打包路径应保留快照兼容性'
+    }
+  } finally {
+    Set-Item -LiteralPath Function:Assert-CodexBundle -Value $originalAssertBundle
+  }
+  $originalBinRoot = ${function:Get-CodexBinRoot}
+  $originalDesktopCandidates = ${function:Get-CodexDesktopBinaryCandidates}
+  try {
+    function Get-CodexBinRoot { return $legacyRoot }
+    function Get-CodexDesktopBinaryCandidates {
+      & $originalDesktopCandidates -InstallRoots @($desktopRoot)
+    }
+    Assert-Equal (Resolve-InstalledCodexBinary) $desktopBinary '完整桌面安装应优先于遗留缓存'
+    Assert-Equal (Resolve-InstalledCodexBinary -BinRoot $legacyRoot) $legacyBinary '显式缓存路径应继续优先'
+    $olderDesktop = New-FixtureBundle (Join-Path $fixtureRoot 'OpenAI.Codex_26.998.1234.0_x64__fixture\app\resources') 'older-desktop'
+    $olderDesktopSnapshot = Copy-CodexBundleSnapshot -SourceBinary $olderDesktop -RuntimeDir $runtime
+    $desktopSnapshot = Copy-CodexBundleSnapshot -SourceBinary $desktopBinary -RuntimeDir $runtime
+    if ($olderDesktopSnapshot -eq $desktopSnapshot) { throw '不同 Desktop 版本复用了同一个 resources 快照。' }
+    Assert-Equal (Get-FileHash -LiteralPath $olderDesktopSnapshot -Algorithm SHA256).Hash (Get-FileHash -LiteralPath $olderDesktop -Algorithm SHA256).Hash '新 Desktop 快照不应覆盖旧版本'
+    Remove-Item -LiteralPath (Join-Path (Split-Path -Parent $desktopBinary) 'codex-command-runner.exe')
+    Assert-Equal (Resolve-InstalledCodexBinary) $legacyBinary '不完整桌面安装应回退至完整遗留缓存'
+  } finally {
+    Set-Item -LiteralPath Function:Get-CodexBinRoot -Value $originalBinRoot
+    Set-Item -LiteralPath Function:Get-CodexDesktopBinaryCandidates -Value $originalDesktopCandidates
+  }
+  Write-Output 'PASS: installed Desktop supersedes legacy cache while explicit paths and incomplete-bundle fallback remain intact'
   $oldSnapshot = Copy-CodexBundleSnapshot -SourceBinary $oldBinary -RuntimeDir $runtime
   $preferencePath = Set-PreferredCodexBundle -RuntimeDir $runtime -SourceBinary $oldBinary -SnapshotBinary $oldSnapshot
   $oldPreferenceHash = (Get-FileHash -LiteralPath $preferencePath -Algorithm SHA256).Hash
@@ -53,6 +89,37 @@ try {
   Assert-Equal $satisfied.status 'current' '运行中的目标快照应使旧 pending 变为 current'
   if (-not (Test-Path -LiteralPath $pendingPath -PathType Leaf)) { throw '只读目标判定不应删除并发标记。' }
   Write-Output 'PASS: matching running bundle consumes stale pending without blocking current'
+
+  $pinRoot = Join-Path $fixtureRoot 'pin'
+  $pinnedBinary = Copy-CodexBundleSnapshot $oldBinary $pinRoot
+  $pinPath = Join-Path $pinRoot 'preferred-app-server-bundle.json'
+  $pin = [ordered]@{
+    pinned = $true; version = 'codex-cli 1.0.0'; snapshotBinary = $pinnedBinary
+    codexSha256 = (Get-FileHash $pinnedBinary).Hash
+    bundleSha256 = Get-CodexBundleContentFingerprint $pinnedBinary
+  }
+  Write-CodexBinaryRecord $pinPath $pin
+  Assert-Equal (Get-CodexRuntimePin $pinRoot -Full).snapshotBinary $pinnedBinary '固定快照读取失败'
+  foreach ($candidate in @($newBinary, $newBinary, $newerBinary, $newerBinary)) {
+    Assert-Equal (Register-CodexBinaryUpdate $pinRoot $candidate $pinnedBinary -InstalledVersion 'codex-cli 2.0.0').status 'pinned' '固定后不应追随安装版本'
+  }
+  if (Test-Path (Join-Path $pinRoot 'pending-app-server-switch.json')) { throw '固定后不应登记自动切换' }
+  $helper = Join-Path (Split-Path $pinnedBinary) 'codex-code-mode-host.exe'
+  Set-Content -LiteralPath $helper -Value 'modified fixture'
+  $rejected = $false
+  try { Get-CodexRuntimePin $pinRoot -Full | Out-Null } catch { $rejected = $true }
+  if (-not $rejected) { throw '固定快照没有检测到配套组件被改动' }
+  Move-Item -LiteralPath $helper -Destination "$helper.disabled"
+  $rejected = $false
+  try { Get-CodexRuntimePin $pinRoot | Out-Null } catch { $rejected = $true }
+  if (-not $rejected) { throw '固定快照没有检测到组件缺失' }
+  Copy-Item -LiteralPath (Join-Path (Split-Path $oldBinary) 'codex-code-mode-host.exe') -Destination $helper
+  $pin.pinned = $false
+  Write-CodexBinaryRecord $pinPath $pin
+  foreach ($expected in @('observing', 'staged')) {
+    Assert-Equal (Register-CodexBinaryUpdate $pinRoot $newBinary $pinnedBinary -InstalledVersion 'codex-cli 2.0.0').status $expected '恢复跟随失败'
+  }
+  Write-Output 'PASS: pin blocks Desktop upgrades, detects modified and missing helpers, and unpin restores tracking'
 
   $invalidRecord = [ordered]@{ snapshotBinary = (Join-Path $fixtureRoot 'missing\codex.exe'); codexSha256 = 'BAD' }
   if (Test-CodexPendingBinarySwitch -Record $invalidRecord -Full) { throw '缺失 bundle 被错误接受。' }

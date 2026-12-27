@@ -32,6 +32,7 @@ function Get-VerifiedAppServerOwner($Listener) {
   return Resolve-ManagedAppServerOwner -Port $url.Port
 }
 
+if (Get-CodexRuntimePin $resolvedRuntime) { throw '版本已固定。请用 request-app-server-reload.ps1 -RuntimeTarget Desktop 恢复跟随。' }
 $sourceBinary = Resolve-CodexBinary -CandidatePath $CodexBinary
 $snapshotBinary = Get-CodexBundleSnapshotPath -SourceBinary $sourceBinary -RuntimeDir $resolvedRuntime
 $currentListener = Get-AppServerListener

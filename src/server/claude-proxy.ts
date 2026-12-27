@@ -5,7 +5,7 @@ import { CLAUDE_BACKEND_URL, claudeBackendKey } from "./claude-transport.js";
 import { claudeOptionsSchema } from "./claude-settings.js";
 
 export function registerClaudeProxy(app: FastifyInstance, requireSession: preHandlerHookHandler, pairingSecret: string,
-  transport: typeof fetch = fetch): void {
+  transport: typeof fetch = fetch) {
   const key = claudeBackendKey(pairingSecret);
   const streams = new Set<AbortController>();
   app.addHook("preClose", async () => { for (const controller of streams) controller.abort(); });
@@ -79,4 +79,10 @@ export function registerClaudeProxy(app: FastifyInstance, requireSession: preHan
       return reply.code(503).send({ error: "Claude 实时连接已断开，页面将自动重连" });
     } finally { clearTimeout(timeout); }
   });
+  return async (id?: string, cursor?: string) => {
+    const result = await proxy("/sessions" + (id ? "/" + encodeURIComponent(id) : "") +
+      (cursor ? "?cursor=" + encodeURIComponent(cursor) : ""));
+    if (result.status !== 200) throw new Error("Claude read unavailable");
+    return result.body;
+  };
 }

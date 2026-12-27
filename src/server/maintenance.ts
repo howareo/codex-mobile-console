@@ -28,5 +28,5 @@ export function maintenanceActive(path: string | null): boolean {
 
 export function isCodexMaintenanceRequest(url: string): boolean {
   const path = url.split("?", 1)[0] ?? "";
-  return /^\/api\/(threads|models|approvals|events)(\/|$)/.test(path) || path === "/api/diagnostics/loaded-tasks";
+  return /^\/api\/(threads|models|approvals|events|aira\/v1\/codex)(\/|$)/.test(path) || path === "/api/diagnostics/loaded-tasks";
 }

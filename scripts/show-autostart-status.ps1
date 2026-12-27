@@ -14,6 +14,7 @@ $installedVersion = if ($installedBinary) { Get-CodexBinaryVersion -BinaryPath $
 $pendingSwitchPath = Join-Path $PSScriptRoot '..\.runtime\pending-app-server-switch.json'
 $pendingSwitchExists = Test-Path -LiteralPath $pendingSwitchPath -PathType Leaf
 $pendingSwitch = Read-CodexBinaryRecord -Path $pendingSwitchPath
+$pin = Get-CodexRuntimePin (Join-Path $PSScriptRoot '..\.runtime') -Full
 $versionMarkerSatisfied = $pendingSwitch -and $runningBinary -and (Test-CodexBinarySatisfiesPendingSwitch -Record $pendingSwitch -BinaryPath $runningBinary)
 if ($versionMarkerSatisfied) { $pendingSwitch = $null; $pendingSwitchExists = $false }
 $autoFailure = Read-AppServerReloadFailure -Path (Join-Path $PSScriptRoot '../.runtime/failed-auto-reload.json')
@@ -47,6 +48,7 @@ $gatewayPid = if ($gateway) { [int]$gateway.OwningProcess } else { 0 }
 $desktopClients = if ($appServer) { @(Get-NetTCPConnection -RemotePort 4500 -State Established -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -ne $gatewayPid } | Select-Object -ExpandProperty OwningProcess -Unique) } else { @() }
 $phoneConnections = if ($gateway) { @(Get-NetTCPConnection -LocalPort 4174 -State Established -ErrorAction SilentlyContinue) } else { @() }
 $binaryDrift = if ($installedBinary -and $runningBinary) { try { (Get-FileHash -LiteralPath $installedBinary -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $runningBinary -Algorithm SHA256).Hash } catch { $installedVersion -ne $runningVersion } } else { $false }
+if ($pin) { $binaryDrift = $runningBinary -ne $pin.snapshotBinary -or $runningVersion -ne $pin.version }
 $reloadWaitReason = if ($configPending -or $pendingSwitch) {
   $targetFingerprint = if ($currentRecord) { [string]$currentRecord.fingerprint } elseif ($pendingRecord) { [string]$pendingRecord.fingerprint } else { '' }
   $reloadTargetKey = "$targetFingerprint`:$($pendingSwitch.codexSha256)"
@@ -54,6 +56,8 @@ $reloadWaitReason = if ($configPending -or $pendingSwitch) {
   Get-AppServerReloadWaitReason -AppPort 4500 -GatewayPort 4174 -ListenUrl 'ws://127.0.0.1:4500' -Failure $autoFailure -TargetKey $reloadTargetKey -CurrentProcessId $(if ($appOwner) { [int]$appOwner.ProcessId } else { 0 }) -CurrentProcessStartedAt $ownerStartedAt
 } elseif ($pendingSwitchExists) {
   '待切换标记无法解析；请执行 diagnose'
+} elseif ($pin -and $binaryDrift) {
+  '运行进程与固定版本不符，请手动检查'
 } elseif ($binaryDrift) {
   '等待看门连续两次确认完整安装 bundle'
 } else {
@@ -82,7 +86,7 @@ $overall = if (-not $appServer) {
   '4500进程' = if ($appServer) { "运行中，PID $($appServer.OwningProcess)" } else { "未运行" }
   '4500实际版本' = if ($runningVersion) { "$runningVersion（$runningBinary）" } else { '未运行或版本读取失败' }
   '已安装版本' = if ($installedVersion) { "$installedVersion（$installedBinary）" } else { '未发现完整安装 bundle' }
-  '版本切换' = if ($versionMarkerSatisfied) { '目标已运行，旧标记不再触发重载' } elseif ($pendingSwitch) { "待处理：$($pendingSwitch.version) -> $($pendingSwitch.snapshotBinary)" } elseif ($pendingSwitchExists) { '待处理标记无法解析' } elseif ($binaryDrift) { '磁盘安装版本与 4500 不同，等待看门连续确认并登记' } else { '已一致' }
+  '版本切换' = if ($pin) { "固定 $($pin.version)，不跟随 Desktop 更新" } elseif ($versionMarkerSatisfied) { '目标已运行，旧标记不再触发重载' } elseif ($pendingSwitch) { "待处理：$($pendingSwitch.version) -> $($pendingSwitch.snapshotBinary)" } elseif ($pendingSwitchExists) { '待处理标记无法解析' } elseif ($binaryDrift) { '磁盘安装版本与 4500 不同，等待看门连续确认并登记' } else { '已一致' }
   '版本等待原因' = $switchWaitReason
   '重载等待' = $reloadWaitReason
   '自动切换策略' = if ($autoFailure) { '失败后按冷却时间有限重试；同一目标连续失败达到上限后暂停并要求手动处理。' } else { '关掉桌面和手机后，只有任务明确空闲约 1 分钟才自动重载；任务运行中或状态未知时继续等待。' }

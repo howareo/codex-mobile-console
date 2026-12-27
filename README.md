@@ -165,12 +165,14 @@ pwsh -File .\scripts\protect-sensitive-runtime.ps1 -Apply
 
 1. 在 iPhone 上连接同一 EasyTier 网络。
 2. 用 Safari 打开 `https://<WINDOWS_PRIVATE_IP>:4174/`；Chrome 可以访问，但添加到主屏幕优先使用 Safari。将占位符替换为 Windows 主机的私网地址。
-3. 按页面提示输入配对密钥。密钥只从 Windows 本机读取：
+3. 第一次打开时按页面提示输入配对密钥。网关会换成 HttpOnly、Secure、SameSite=Strict Cookie；刷新和重新打开时会沿用有效会话并自动续期。密钥只从 Windows 本机读取：
 
 ```powershell
 Get-Content -LiteralPath .\.runtime\private\pairing-secret.txt
 ```
 4. 需要 PWA 时，在 Safari 使用“分享”->“添加到主屏幕”。
+
+选择“退出会话”会撤销当前浏览器的登录。清除站点数据、会话过期或更换配对密钥后，重新输入配对密钥即可。
 
 ## 部署更新（代码或 Codex 升级后）
 

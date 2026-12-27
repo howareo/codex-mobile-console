@@ -57,13 +57,10 @@ function Resolve-InstalledCodexBinary {
   if ($PSBoundParameters.ContainsKey('BinRoot')) {
     return Resolve-CodexBinary -BinRoot $BinRoot
   }
-  try {
-    return Resolve-CodexBinary
-  } catch {
-    $desktop = Resolve-CodexDesktopBinary
-    if ($desktop) { return [string]$desktop.Path }
-    throw
-  }
+  # Desktop upgrades can leave a complete but stale legacy cache behind.
+  $desktop = Resolve-CodexDesktopBinary
+  if ($desktop) { return [string]$desktop.Path }
+  return Resolve-CodexBinary
 }
 
 function Read-CodexBinaryRecord {
@@ -129,6 +126,20 @@ function Test-CodexBinarySatisfiesPendingSwitch {
   return $true
 }
 
+function Get-CodexRuntimePin {
+  param([string]$RuntimeDir, [switch]$Full)
+  $path = Join-Path $RuntimeDir 'preferred-app-server-bundle.json'
+  if (-not (Test-Path -LiteralPath $path)) { return }
+  $record = Read-CodexBinaryRecord -Path $path
+  if (-not $record) { throw "无法读取首选版本，暂停自动切换：$path" }
+  if (-not $record.pinned) { return }
+  if (-not $record.version -or -not $record.codexSha256 -or -not $record.bundleSha256 -or
+      -not (Test-CodexPendingBinarySwitch -Record $record -Full:$Full)) {
+    throw "固定快照不完整或哈希不符：$($record.version)，拒绝自动换版。"
+  }
+  return $record
+}
+
 function Register-CodexBinaryUpdate {
   [CmdletBinding()]
   param(
@@ -141,6 +152,8 @@ function Register-CodexBinaryUpdate {
   )
 
   $resolvedRuntime = [System.IO.Path]::GetFullPath($RuntimeDir)
+  $pin = Get-CodexRuntimePin $resolvedRuntime
+  if ($pin) { return [pscustomobject]@{ status = 'pinned'; record = $pin; changed = $false } }
   $observationPath = Join-Path $resolvedRuntime 'installed-app-server-candidate.json'
   $pendingPath = Join-Path $resolvedRuntime 'pending-app-server-switch.json'
   $metadata = Get-CodexBundleMetadata -BinaryPath $InstalledBinary

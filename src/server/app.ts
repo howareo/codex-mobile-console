@@ -1,4 +1,7 @@
 import { registerClaudeProxy } from "./claude-proxy.js";
+import { registerAgy } from "./antigravity.js";
+import { registerAira } from "./aira-reader.js";
+import { QuestionInbox } from "./aira-questions.js";
 import { createClaudeVersionReporter, type ClaudeVersions } from "./claude-versions.js";
 import { contextUsageFromRpc, readRolloutContextUsage } from "./context-usage.js";
 import type { ThreadContextUsage } from "../shared/types.js";
@@ -14,6 +17,7 @@ import websocket from "@fastify/websocket";
 import type { WebSocket } from "ws";
 import { AppServerClient, type AppServerFrame, type AppServerRequestPriority } from "../protocol/app-server-client.js";
 import type { ApprovalRequest, JsonObject, LoadedTasksDiagnosticsResult, ModelListResult, RpcId, RpcNotification, ThreadMetadataResult, ThreadPageResult, ThreadSummary, TurnInput } from "../shared/types.js";
+import { USER_INPUT_METHOD, isUserInputRequest, userInputQuestions, validUserInputAnswers } from "../shared/user-input.js";
 import { formatMobileAttachments, MAX_ATTACHMENTS_PER_TURN } from "../shared/attachments.js";
 import { readAttachment, registerAttachments, turnAttachmentIds } from "./attachments.js";
 import { normalizeThreadCwd } from "../shared/cwd.js";
@@ -42,6 +46,7 @@ const MAX_IMAGE_UPLOAD_BYTES = 8 * 1024 * 1024;
 const IMAGE_MIME_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif"] as const;
 type ImageMimeType = typeof IMAGE_MIME_TYPES[number];
 const APPROVAL_METHODS = new Set([
+  USER_INPUT_METHOD,
   "item/commandExecution/requestApproval",
   "item/fileChange/requestApproval",
   "item/permissions/requestApproval",
@@ -70,6 +75,9 @@ export async function createGatewayApp(config: GatewayConfig, upstream: AppServe
   const socketPongAt = new Map<WebSocket, number>();
   const socketSessionIds = new Map<WebSocket, string>();
   const approvals = new Map<string, ApprovalRequest>();
+  const questions = new QuestionInbox(() => upstream.connectionState === "open");
+  const blockingApprovalCount = (): number => [...approvals.values()]
+    .filter(approval => !isUserInputRequest(approval) || approval.params.isBlocking !== false).length;
   const activeThreadWrites = new Map<string, string>();
   const writeReceipts = new Map<string, WriteReceipt>();
   const subscribedThreads = new Set<string>();
@@ -127,6 +135,12 @@ export async function createGatewayApp(config: GatewayConfig, upstream: AppServe
   // Browsers always send Origin on cross-site POST and WebSocket handshakes.
   // Requests without Origin (same-origin GET, local tools, tests) stay allowed.
   app.addHook("onRequest", async (request, reply) => {
+    // Aira device credentials are never a legacy web session (including WS).
+    // Fastify's route template also covers authenticated downloads and plugins.
+    if (config.airaDevices && request.headers.authorization !== undefined &&
+        !request.routeOptions.url?.startsWith("/api/aira/v1/")) {
+      return reply.header("Cache-Control", "no-store").code(403).send({ code: "WRONG_CLIENT" });
+    }
     const origin = request.headers.origin;
     if (origin === undefined) return;
     const path = request.url.split("?", 1)[0] ?? "";
@@ -392,7 +406,7 @@ export async function createGatewayApp(config: GatewayConfig, upstream: AppServe
 
   const flushSnapshotQueue = (): void => {
     if (snapshotsRunning || pendingSnapshotThreads.size === 0) return;
-    const capacity = backgroundSnapshotCapacity(activeThreadWrites.size, approvals.size, upstream.pendingRequestCount ?? 0);
+    const capacity = backgroundSnapshotCapacity(activeThreadWrites.size, blockingApprovalCount(), upstream.pendingRequestCount ?? 0);
     if (capacity === 0) {
       scheduleSnapshotFlush(SNAPSHOT_COALESCE_MS);
       return;
@@ -488,7 +502,14 @@ export async function createGatewayApp(config: GatewayConfig, upstream: AppServe
     return `<!doctype html><meta charset="utf-8"><title>Updating</title><body style="background:#101210;color:#e8ece9;font-family:system-ui;padding:24px">Updating mobile console...<script>(async()=>{if("serviceWorker"in navigator){for(const registration of await navigator.serviceWorker.getRegistrations())await registration.unregister()}if("caches"in window){for(const key of await caches.keys())await caches.delete(key)}location.replace("/?v=2026080902")})()</script></body>`;
   });
 
-  registerClaudeProxy(app, requireSession, config.pairingSecret);
+  const claude = registerClaudeProxy(app, requireSession, config.pairingSecret);
+  const agy = registerAgy(app, requireSession, config.antigravityExe);
+  if (config.airaDevices && config.tls && config.authRequired === true) {
+    registerAira(app, config.airaDevices, {
+      codex: (id, cursor) => id ? loadThreadPage(id, cursor) : loadThreadList(),
+      claude, ...(agy ? { antigravity: agy } : {})
+    }, {codex:questions, ...(agy && config.airaAgyQuestions ? {antigravity:config.airaAgyQuestions} : {})});
+  }
 
   // ok/service identify a live gateway; upstream and maintenance tell the
   // watchdog whether that live gateway can actually serve Codex requests.
@@ -521,8 +542,8 @@ export async function createGatewayApp(config: GatewayConfig, upstream: AppServe
       threadPagesInFlight: threadPageInFlight.size,
       lastSnapshotAt,
       lastSnapshotErrorAt,
-      backgroundPaused: backgroundSnapshotCapacity(activeThreadWrites.size, approvals.size, upstream.pendingRequestCount ?? 0) === 0,
-      backgroundPauseReason: backgroundSnapshotPauseReason(activeThreadWrites.size, approvals.size, upstream.pendingRequestCount ?? 0),
+      backgroundPaused: backgroundSnapshotCapacity(activeThreadWrites.size, blockingApprovalCount(), upstream.pendingRequestCount ?? 0) === 0,
+      backgroundPauseReason: backgroundSnapshotPauseReason(activeThreadWrites.size, blockingApprovalCount(), upstream.pendingRequestCount ?? 0),
       mode: "adaptive"
     },
     writes: { activeThreads: activeThreadWrites.size },
@@ -846,17 +867,22 @@ export async function createGatewayApp(config: GatewayConfig, upstream: AppServe
 
   app.get("/api/approvals", { preHandler: requireSession }, async () => ({ data: [...approvals.values()] }));
 
-  app.post<{ Params: { requestId: string }; Body: { decision?: string } }>("/api/approvals/:requestId", { preHandler: requireSession }, async (request, reply) => {
+  app.post<{ Params: { requestId: string }; Body: { decision?: string; answers?: unknown } }>("/api/approvals/:requestId", { preHandler: requireSession }, async (request, reply) => {
     const approval = approvals.get(request.params.requestId);
     if (!approval) return reply.code(404).send({ error: "approval request not found" });
-    if (request.body?.decision !== "accept" && request.body?.decision !== "decline") {
+    const userInput = isUserInputRequest(approval);
+    if (userInput ? !validUserInputAnswers(userInputQuestions(approval), request.body?.answers)
+      : request.body?.decision !== "accept" && request.body?.decision !== "decline") {
+      if (userInput) return reply.code(400).send({ error: "请完整选择或填写所有问题，再提交回答。" });
       return reply.code(400).send({ error: "decision must be accept or decline" });
     }
-    upstream.respondToServerRequest(approval.id, approvalResponse(approval, request.body.decision));
+    questions.remove(approval.id);
+    upstream.respondToServerRequest(approval.id, userInput ? { answers: request.body.answers }
+      : approvalResponse(approval, request.body.decision as "accept" | "decline"));
     approvals.delete(request.params.requestId);
     const threadId = typeof approval.params.threadId === "string" ? approval.params.threadId : null;
     if (threadId) releaseThreadIfUnused(threadId);
-    logger.info("approval.resolved", { approvalId: approval.id, method: approval.method, decision: request.body.decision });
+    logger.info("approval.resolved", { approvalId: approval.id, method: approval.method, decision: userInput ? "answered" : request.body.decision });
     broadcast(sockets, { method: "approval/resolved", params: { requestId: approval.id } }, logger);
     return { ok: true };
   });
@@ -997,6 +1023,8 @@ export async function createGatewayApp(config: GatewayConfig, upstream: AppServe
       const params = objectValue(notification.params);
       if (params && isRpcId(params.requestId)) {
         const approval = approvals.get(String(params.requestId));
+        if (approval && params.threadId !== undefined && params.threadId !== approval.params.threadId) return;
+        questions.remove(params.requestId, params.threadId);
         approvals.delete(String(params.requestId));
         const threadId = approval && typeof approval.params.threadId === "string" ? approval.params.threadId : null;
         if (threadId) releaseThreadIfUnused(threadId);
@@ -1013,6 +1041,16 @@ export async function createGatewayApp(config: GatewayConfig, upstream: AppServe
   });
   upstream.on("serverRequest", (message: unknown) => {
     const approval = approvalValue(message);
+    if (approval && config.airaDevices && config.tls && config.authRequired === true) {
+      questions.offer("codex", approval, result => {
+        const key=String(approval.id);
+        if (isUserInputRequest(approval) && approvals.get(key)!==approval) throw Error("Expired question");
+        if (isUserInputRequest(approval)) approvals.delete(key);
+        upstream.respondToServerRequest(approval.id, result);
+        if (typeof approval.params.threadId==="string") releaseThreadIfUnused(approval.params.threadId);
+        broadcast(sockets, {method:"approval/resolved",params:{requestId:approval.id}}, logger);
+      });
+    }
     if (approval && APPROVAL_METHODS.has(approval.method)) approvals.set(String(approval.id), approval);
     logger.info("upstream.server_request", { method: approval?.method || "unknown", approvalId: approval?.id, approvals: approvals.size });
     broadcast(sockets, { method: "connection/serverRequest", params: { message: compactNotification(message, config.pairingSecret) } }, logger);
@@ -1030,6 +1068,7 @@ export async function createGatewayApp(config: GatewayConfig, upstream: AppServe
   });
   upstream.on("error", (error: Error) => logger.error("upstream.error", { error }));
   upstream.on("close", (error: Error) => {
+    questions.clear();
     approvals.clear();
     subscribedThreads.clear();
     liveContextUsage.clear();

@@ -3,6 +3,7 @@ param(
   [switch]$Apply,
   [string]$Confirmation,
   [string]$Reason = 'manual',
+  [ValidatePattern('^(Desktop|\d+\.\d+\.\d+)$')][string]$RuntimeTarget,
   [string]$RuntimeDir = (Join-Path $PSScriptRoot '..\.runtime'),
   [string]$ListenUrl = 'ws://127.0.0.1:4500',
   [string]$HostAddress = '',
@@ -17,6 +18,7 @@ $HostAddress = Resolve-MobileHostAddress $HostAddress
 $PSNativeCommandUseErrorActionPreference = $false
 . (Join-Path $PSScriptRoot 'codex-config-fingerprint.ps1')
 . (Join-Path $PSScriptRoot 'codex-binary-update.ps1')
+. (Join-Path $PSScriptRoot 'runtime-selection.ps1')
 . (Join-Path $PSScriptRoot 'test-app-server-idle.ps1')
 . (Join-Path $PSScriptRoot 'get-managed-app-server.ps1')
 . (Join-Path $PSScriptRoot 'resolve-powershell.ps1')
@@ -94,8 +96,21 @@ $markerPath = Join-Path $resolvedRuntime 'pending-app-server-reload.json'
 $statePath = Join-Path $resolvedRuntime 'app-server-config-fingerprint.json'
 $switchPath = Join-Path $resolvedRuntime 'pending-app-server-switch.json'
 $failurePath = Join-Path $resolvedRuntime 'failed-auto-reload.json'
-$pendingSwitch = Read-CodexBinaryRecord -Path $switchPath
-if ($pendingSwitch -and -not (Test-CodexPendingBinarySwitch -Record $pendingSwitch -Full)) {
+$pin = Get-CodexRuntimePin $resolvedRuntime -Full
+if ($RuntimeTarget) {
+  if ($Apply -and $Confirmation -notin @('RELOAD_SHARED_APP_SERVER', 'RESTART_4500')) { throw '需要确认词 RESTART_4500。' }
+  if ($Reason -ne 'manual' -or $ListenUrl -ne 'ws://127.0.0.1:4500' -or $GatewayPort -ne 4174 -or
+      $resolvedRuntime -ne [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\.runtime'))) { throw '手动版本切换仅适用于本机默认共享实例。' }
+  if (Test-Path -LiteralPath $switchPath) { throw '另有待处理的版本切换，未覆盖，请先检查。' }
+  $pendingSwitch = Resolve-RuntimeSelection $resolvedRuntime $RuntimeTarget -Stage:$Apply
+  $watch = Get-RuntimeWatchdog
+  Write-Output "手动目标：$($pendingSwitch.version)；固定=$($pendingSwitch.pinned)。看门 PID $($watch.Id) 将在维护窗口重新加载。"
+} elseif ($pin) {
+  $pendingSwitch = $null
+} else {
+  $pendingSwitch = Read-CodexBinaryRecord -Path $switchPath
+}
+if ($pendingSwitch -and (-not $RuntimeTarget -or $Apply) -and -not (Test-CodexPendingBinarySwitch -Record $pendingSwitch -Full)) {
   if ($Apply) { Write-StackEvent -RuntimeDir $resolvedRuntime -Event 'reload.refused' -Details @{ stage = 'bundle-validation'; targetVersion = [string]$pendingSwitch.version } }
   throw '待切换 Codex bundle 校验失败，保留当前 4500；请先运行 diagnose。'
 }
@@ -110,7 +125,7 @@ $blockers = @($clients.Messages)
 $idle = Get-AppServerIdleSnapshot -Url $ListenUrl
 
 if (-not $Apply) {
-  Format-AppServerReloadPreview -ProcessId $owner.ProcessId -Fingerprint $record.fingerprint -PendingSwitch $pendingSwitch -Clients $clients -Idle $idle -Wait:$Wait -WaitSeconds $WaitSeconds | Write-Output
+  Format-AppServerReloadPreview -ProcessId $owner.ProcessId -Fingerprint $record.fingerprint -PendingSwitch $pendingSwitch -Clients $clients -Idle $idle -Wait:($Wait -or [bool]$RuntimeTarget) -WaitSeconds $WaitSeconds | Write-Output
   exit 0
 }
 if ($Confirmation -notin @('RELOAD_SHARED_APP_SERVER', 'RESTART_4500')) {
@@ -126,9 +141,10 @@ Write-StackEvent -RuntimeDir $resolvedRuntime -Event 'reload.target' -Details @{
   unknownTasks = $idle.unknownCount
   idleError = [bool]$idle.error
 }
-Write-CodexConfigReloadMarker $markerPath $record $Reason | Out-Null
+if (-not $RuntimeTarget) { Write-CodexConfigReloadMarker $markerPath $record $Reason | Out-Null }
+$notice = if ($RuntimeTarget) { '仅本次手动切换，不登记自动重载' } else { '已登记待重载' }
 if ($Wait -and ($blockers.Count -gt 0 -or $idle.error -or $idle.unknownCount -gt 0 -or -not $idle.idle)) {
-  Write-Output "已登记待重载，最多等待 $WaitSeconds 秒直到桌面和手机断开且任务明确空闲。"
+  Write-Output "$notice，最多等待 $WaitSeconds 秒直到桌面和手机断开且任务明确空闲。"
   $deadline = (Get-Date).AddSeconds($WaitSeconds)
   do {
     Start-Sleep -Seconds 5
@@ -144,11 +160,11 @@ if ($Wait -and ($blockers.Count -gt 0 -or $idle.error -or $idle.unknownCount -gt
 }
 if ($blockers.Count -gt 0) {
   Write-StackEvent -RuntimeDir $resolvedRuntime -Event 'reload.deferred' -Details @{ stage = 'clients'; oldPid = [int]$owner.ProcessId; blockers = $blockers }
-  throw "已登记待重载，但当前任务链路仍在使用 app-server：$($blockers -join '；')。先关 Codex Desktop 和手机页面，或加上 -Wait 后再关窗口。"
+  throw "$notice，但当前任务链路仍在使用 app-server：$($blockers -join '；')。先关 Codex Desktop 和手机页面，或加上 -Wait 后再关窗口。"
 }
 if ($idle.error -or $idle.unknownCount -gt 0 -or -not $idle.idle) {
   Write-StackEvent -RuntimeDir $resolvedRuntime -Event 'reload.deferred' -Details @{ stage = 'idle'; oldPid = [int]$owner.ProcessId; busyTasks = $idle.busyCount; unknownTasks = $idle.unknownCount; idleError = [bool]$idle.error }
-  throw '已登记待重载，但任务仍在运行、状态未知或空闲检查失败；4500 保持运行。'
+  throw "$notice，但任务仍在运行、状态未知或空闲检查失败；4500 保持运行。"
 }
 
 $oldPid = [int]$owner.ProcessId
@@ -163,7 +179,19 @@ $healthyNewProcess = $false
 $maintenancePath = Join-Path $resolvedRuntime 'gateway-maintenance.json'
 $maintenanceOwned = $false
 $maintenanceStream = $null
+$resumeWatch = $false
 try {
+  if ($RuntimeTarget) {
+    if (-not (Test-CodexPendingBinarySwitch $pendingSwitch -Full) -or
+        -not (Test-CodexBundle $oldBinary) -or -not $oldPreferred -or
+        (Resolve-PreferredCodexBinary $resolvedRuntime) -ne $oldBinary) { throw '切换目标或当前回滚点失效。' }
+    if ((Get-RuntimeWatchdog).Id -ne $watch.Id -or $watch.HasExited -or
+        (Get-CimInstance Win32_Process -Filter "ParentProcessId=$($watch.Id) AND Name='pwsh.exe'")) { throw '看门正在执行维护或进程已变化，请稍后重试。' }
+    # Only the scheduler-verified watcher, not its descendants or the gateway.
+    Stop-Process -InputObject $watch -ErrorAction Stop
+    $resumeWatch = $true
+    if (-not $watch.WaitForExit(5000) -or (Test-Path -LiteralPath $switchPath)) { throw '看门未暂停或出现新的版本请求。' }
+  }
   # Stop accepting mobile requests before the final idle probe. An existing
   # request must finish before its turn can be reliably observed as busy.
   $gateway = Get-Listener $GatewayPort
@@ -208,10 +236,16 @@ try {
   Write-StackEvent -RuntimeDir $resolvedRuntime -Event 'reload.old-stopped' -Details @{ oldPid = $oldPid }
 
   $failureStage = 'start-new'
-  $ensureResult = Invoke-ReloadEnsure -ScriptPath (Join-Path $PSScriptRoot 'ensure-mobile-stack.ps1') -Arguments @('-HostAddress', $HostAddress, '-GatewayPort', [string]$GatewayPort, '-AppServerUrl', $ListenUrl, '-ApplyPendingSwitch') -OutputDirectory $resolvedRuntime
-  $ensureExitCode = $ensureResult.ExitCode
-  $ensureOutput = $ensureResult.Output
-  if ($ensureExitCode -ne 0) { throw "启动新 app-server 失败（退出码 $ensureExitCode）：$([string]::Join('；', $ensureOutput))" }
+  if ($RuntimeTarget) {
+    $startedConfig = Get-CodexConfigFingerprintRecord
+    & (Join-Path $PSScriptRoot 'start-shared-app-server.ps1') -Apply -Confirmation START_SHARED_APP_SERVER -ListenUrl $ListenUrl -CodexBinary $pendingSwitch.snapshotBinary -RuntimeDir $resolvedRuntime
+    if (-not (Wait-AppServerReady)) { throw '手动目标没有通过 readyz。' }
+  } else {
+    $ensureResult = Invoke-ReloadEnsure -ScriptPath (Join-Path $PSScriptRoot 'ensure-mobile-stack.ps1') -Arguments @('-HostAddress', $HostAddress, '-GatewayPort', [string]$GatewayPort, '-AppServerUrl', $ListenUrl, '-ApplyPendingSwitch') -OutputDirectory $resolvedRuntime
+    $ensureExitCode = $ensureResult.ExitCode
+    $ensureOutput = $ensureResult.Output
+    if ($ensureExitCode -ne 0) { throw "启动新 app-server 失败（退出码 $ensureExitCode）：$([string]::Join('；', $ensureOutput))" }
+  }
   $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
   do { Start-Sleep -Milliseconds 250; $listener = Get-Listener $url.Port } while (-not $listener -and (Get-Date) -lt $deadline)
   if (-not $listener) { throw "新 app-server 未在超时内监听端口 $($url.Port)。" }
@@ -228,7 +262,17 @@ try {
   }
   $failureStage = 'verify-protocol'
   $protocol = Assert-AppServerProtocol
+  if ($RuntimeTarget) {
+    $failureStage = 'commit-selection'
+    $confirmedOwner = Get-VerifiedAppServerOwner
+    if ($confirmedOwner.ProcessId -ne $newOwner.ProcessId -or $confirmedOwner.CreationDate -ne $newOwner.CreationDate) {
+      throw '协议验证期间 4500 进程发生变化，未固定。'
+    }
+    $pendingSwitch | Add-Member selectedAt ([DateTime]::UtcNow.ToString('o'))
+    Write-CodexBinaryRecord $preferredPath $pendingSwitch
+  }
   $healthyNewProcess = $true
+  if ($RuntimeTarget) { Write-CodexConfigFingerprintRecord $statePath $startedConfig }
   Write-StackEvent -RuntimeDir $resolvedRuntime -Event 'reload.verified' -Details @{ oldPid = $oldPid; newPid = [int]$newOwner.ProcessId; threadCount = $protocol.threadCount }
   $applied = Read-CodexConfigFingerprintRecord $statePath
   $current = Get-CodexConfigFingerprintRecord
@@ -245,10 +289,12 @@ try {
   Write-StackEvent -RuntimeDir $resolvedRuntime -Event 'reload.completed' -Details @{ oldPid = $oldPid; newPid = [int]$newOwner.ProcessId; configFingerprint = $applied.fingerprint; targetVersion = [string]$pendingSwitch.version }
 } catch {
   $failure = $_.Exception.Message
-  try { Write-CodexConfigReloadMarker $markerPath (Get-CodexConfigFingerprintRecord) 'reload-failed' | Out-Null } catch { }
+  if (-not $RuntimeTarget) {
+    try { Write-CodexConfigReloadMarker $markerPath (Get-CodexConfigFingerprintRecord) 'reload-failed' | Out-Null } catch { }
+  }
   # Only restore the switch record this run may have consumed. A run refused
   # before stopping 4500 (e.g. losing to a concurrent reload) holds a stale copy.
-  if ($pendingSwitch -and $oldStopped -and -not $healthyNewProcess) { Write-CodexBinaryRecord -Path $switchPath -Record $pendingSwitch }
+  if (-not $RuntimeTarget -and $pendingSwitch -and $oldStopped -and -not $healthyNewProcess) { Write-CodexBinaryRecord -Path $switchPath -Record $pendingSwitch }
   $rollbackAttempted = $oldStopped
   $rollbackError = $null
   if ($oldStopped -and -not $healthyNewProcess) {
@@ -256,11 +302,15 @@ try {
       $rollbackListener = Get-Listener $url.Port
       if ($rollbackListener) {
         $rollbackOwner = Get-VerifiedAppServerOwner
+        if ($RuntimeTarget -and ($rollbackOwner.ExecutablePath -ne $pendingSwitch.snapshotBinary -or
+            ($newOwner -and ($rollbackOwner.ProcessId -ne $newOwner.ProcessId -or $rollbackOwner.CreationDate -ne $newOwner.CreationDate)))) {
+          throw '4500 已由其他进程接管，未强制停止。'
+        }
         if ([int]$rollbackOwner.ProcessId -ne $oldPid) { Stop-Process -Id ([int]$rollbackOwner.ProcessId) -Force -ErrorAction Stop; Start-Sleep -Milliseconds 500 }
       }
       if (-not (Get-Listener $url.Port) -and (Test-CodexBundle -BinaryPath $oldBinary)) {
         & (Join-Path $PSScriptRoot 'start-shared-app-server.ps1') -Apply -Confirmation START_SHARED_APP_SERVER -ListenUrl $ListenUrl -CodexBinary $oldBinary -RuntimeDir $resolvedRuntime | Out-Null
-        if ($oldPreferred -and $oldPreferred.sourceBinary) { Set-PreferredCodexBundle -RuntimeDir $resolvedRuntime -SourceBinary ([string]$oldPreferred.sourceBinary) -SnapshotBinary $oldBinary | Out-Null }
+        if (-not $RuntimeTarget -and $oldPreferred -and $oldPreferred.sourceBinary) { Write-CodexBinaryRecord $preferredPath $oldPreferred }
         if (-not (Wait-AppServerReady -Seconds 20)) { throw '原版本 app-server 未在 20 秒内通过 readyz。' }
         [void](Assert-AppServerProtocol)
         $rollbackSucceeded = $true
@@ -283,6 +333,7 @@ try {
     rollbackError = $rollbackError
     appServer = Get-StackPortSnapshot -Port $url.Port
   }
+  if ($RuntimeTarget -and -not $healthyNewProcess) { throw "手动切换失败，未提交新版本。原进程已停=$oldStopped，原版本已恢复=$rollbackSucceeded。$failure $rollbackError" }
   if ($rollbackError) { throw "重载失败且原版本恢复验证也失败，待处理标记已保留：$failure；恢复错误：$rollbackError" }
   if ($healthyNewProcess) { throw "新 app-server 已通过协议验证，但收尾步骤异常；健康进程保持运行：$failure" }
   if (-not $oldStopped) { throw "重载在停止旧进程前暂停，原 4500 保持运行且待处理标记已保留：$failure" }
@@ -295,5 +346,11 @@ try {
       $currentGate = Get-Content -LiteralPath $maintenancePath -Raw | ConvertFrom-Json
       if ($currentGate.nonce -eq $nonce) { Remove-Item -LiteralPath $maintenancePath -ErrorAction Stop }
     } catch { Write-Warning '维护标记清理未完成；已释放文件锁，不会继续阻塞手机。' }
+  }
+  if ($resumeWatch) {
+    try { Resume-RuntimeWatchdog } catch {
+      Write-Warning $_.Exception.Message
+      if ($healthyNewProcess) { throw '版本已切换，但看门未确认恢复，请检查 Codex Mobile Console 计划任务。' }
+    }
   }
 }

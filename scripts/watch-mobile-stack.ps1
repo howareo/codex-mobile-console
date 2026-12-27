@@ -222,15 +222,17 @@ try {
       $gatewayHealth = Get-GatewayHealth -Address $HostAddress -Port $GatewayPort
       $gatewayHealthy = [bool]$gatewayHealth
       try { Ensure-ClaudeBackend -ProjectRoot $ProjectRoot } catch { Write-WatchLog "Claude 只读服务异常（Codex 不受影响）：$($_.Exception.Message)" }
+      $pin = Get-CodexRuntimePin $RuntimeDir
       if ($appServerHealthy) {
         try { $appOwner = Resolve-ManagedAppServerOwner -Port $appServerUri.Port -AllowMissing } catch { $appOwner = $null }
         if ($appOwner) {
           Sync-AppServerState $appOwner
-          $installedBinary = Resolve-InstalledCodexBinary
+          $installedBinary = if ($pin) { $pin.snapshotBinary } else { Resolve-InstalledCodexBinary }
           $binaryUpdate = Register-CodexBinaryUpdate -RuntimeDir $RuntimeDir -InstalledBinary $installedBinary -RunningBinary ([string]$appOwner.ExecutablePath) -RunningPid ([int]$appOwner.ProcessId)
           $binaryStatus = "$($binaryUpdate.status):$($binaryUpdate.record.sourceFingerprint)"
           if ($binaryStatus -ne $lastBinaryStatus) {
             switch ($binaryUpdate.status) {
+              'pinned' { Write-WatchLog "共享运行时已固定：$($pin.version)，不跟随 Desktop 升级。" }
               'observing' { Write-WatchLog "发现 Codex 安装程序变化，正在等待完整 bundle 连续稳定：$($binaryUpdate.record.version)，第 $($binaryUpdate.record.stableObservations) 次。" }
               'changed-during-copy' { Write-WatchLog 'Codex 安装程序在快照期间仍有变化，放弃本次候选并重新观察。' }
               'staged' { Write-WatchLog "Codex 新版本已验证并预存：$($binaryUpdate.record.version)。当前 PID $($appOwner.ProcessId) 保持运行，等待用户维护窗口重载。" }
@@ -246,7 +248,7 @@ try {
         }
       }
       $state = "app-server=" + $(if ($appServerHealthy) { "正常" } else { "缺失" }) + ", gateway=" + (Format-GatewayState $gatewayHealth)
-      $versionPending = Read-CodexBinaryRecord (Join-Path $RuntimeDir 'pending-app-server-switch.json')
+      $versionPending = if (-not $pin) { Read-CodexBinaryRecord (Join-Path $RuntimeDir 'pending-app-server-switch.json') }
       if ($versionPending -and $appOwner -and (Test-CodexBinarySatisfiesPendingSwitch -Record $versionPending -BinaryPath ([string]$appOwner.ExecutablePath))) { $versionPending = $null }
       $pendingRecord = Read-CodexConfigFingerprintRecord $PendingReloadPath
       $configMarkerSatisfied = Test-CodexConfigReloadMarkerSatisfied -Marker $pendingRecord -Applied $appliedRecord -Current $configRecord

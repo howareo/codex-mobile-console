@@ -3,7 +3,8 @@ param(
   [string]$HostAddress = '',
   [int]$Port = 4174,
   [string]$AppServerUrl = "ws://127.0.0.1:4500",
-  [switch]$LegacySensitiveRuntime
+  [switch]$LegacySensitiveRuntime,
+  [switch]$AllowUnauthenticatedLocalDevelopment
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,8 +37,13 @@ $env:CODEX_MOBILE_TLS_CERT = $TlsCertificate
 $env:CODEX_MOBILE_TLS_KEY = $TlsKey
 $env:CODEX_MOBILE_LOG_FILE = $LogFile
 $env:CODEX_MOBILE_SESSION_STORE_FILE = $SessionStoreFile
-# 公开部署默认要求使用配对密钥验证。
 $env:CODEX_MOBILE_AUTH_REQUIRED = "1"
+if ($AllowUnauthenticatedLocalDevelopment) {
+  if ($HostAddress -notin @("127.0.0.1", "localhost", "::1")) {
+    throw "免登录开发模式只允许绑定本机回环地址。"
+  }
+  $env:CODEX_MOBILE_AUTH_REQUIRED = "0"
+}
 
 Write-Host "手机网关：https://${HostAddress}:$Port/"
 Write-Host "诊断日志：$LogFile"

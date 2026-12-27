@@ -2,6 +2,9 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
 export interface GatewayConfig {
+  // Explicit host injection only. Never enable this from legacy auth settings.
+  airaDevices?: import("./aira-reader.js").AiraDevices;
+  airaAgyQuestions?: import("./aira-questions.js").QuestionInbox;
   appServerUrl: string;
   pairingSecret: string;
   host: string;
@@ -14,6 +17,7 @@ export interface GatewayConfig {
   imageUploadRoot?: string | null;
   uploadRoot?: string | null;
   authRequired?: boolean;
+  antigravityExe?: string;
 }
 
 const DEFAULT_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
@@ -38,6 +42,7 @@ export async function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env): P
     throw new Error("non-loopback gateway binds require TLS");
   }
   const result: GatewayConfig = {
+    ...(env.AIRA_ANTIGRAVITY_EXE?.trim() ? {antigravityExe:env.AIRA_ANTIGRAVITY_EXE.trim()} : {}),
     appServerUrl,
     pairingSecret,
     host,

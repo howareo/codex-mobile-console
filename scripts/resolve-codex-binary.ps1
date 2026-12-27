@@ -189,6 +189,14 @@ function Get-CodexBundleSnapshotPath {
   Assert-CodexBundle -BinaryPath $SourceBinary
   $sourceDirectory = Split-Path -Parent ([System.IO.Path]::GetFullPath($SourceBinary))
   $bundleId = Split-Path -Leaf $sourceDirectory
+  # Packaged Desktop versions all use app\resources; preserve each version's snapshot.
+  if ($bundleId -ieq 'resources') {
+    $packageRoot = Split-Path -Parent (Split-Path -Parent $sourceDirectory)
+    if ($packageRoot) {
+      $packageName = Split-Path -Leaf $packageRoot
+      if ($packageName -like 'OpenAI.Codex_*') { $bundleId = $packageName }
+    }
+  }
   $npmResourceDirectory = Join-Path (Split-Path -Parent $sourceDirectory) 'codex-resources'
   if ($bundleId -ieq 'bin' -and (Test-Path -LiteralPath $npmResourceDirectory -PathType Container)) {
     $bundleId = (Get-FileHash -LiteralPath $SourceBinary -Algorithm SHA256).Hash.Substring(0, 16).ToLowerInvariant()
